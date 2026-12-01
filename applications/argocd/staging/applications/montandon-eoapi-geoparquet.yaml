@@ -32,6 +32,23 @@ spec:
             password: DB_PASSWORD
         storage:
           outputPath: abfs://montandon-eoapi-staging-geoparquet-container@montystaging6757.dfs.core.windows.net
+        jobs:
+          complete:
+            resources:
+              requests:
+                memory: "4Gi"
+                cpu: "500m"
+              limits:
+                memory: "8Gi"
+                cpu: "1"
+          incremental:
+            resources:
+              requests:
+                memory: "2Gi"
+                cpu: "250m"
+              limits:
+                memory: "6Gi"
+                cpu: "1"
         exportConfig:
           exportAll: true
         extraEnv:
