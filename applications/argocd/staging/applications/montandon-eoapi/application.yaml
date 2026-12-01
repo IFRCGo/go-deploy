@@ -11,7 +11,7 @@ spec:
 
   - repoURL: https://devseed.com/eoapi-k8s/
     chart: eoapi
-    targetRevision: 0.17.4
+    targetRevision: 0.18.1
     helm:
       valueFiles:
         - values/argocd.yaml
@@ -128,7 +128,17 @@ spec:
               update_collection_extent: "scheduled"
             queryables:
               - name: "stac_queryables.json"
-                indexFields: ["monty:corr_id"]
+                # pgstac 0.10: array fields get GIN, others BTREE (default_index_type).
+                # Fields left out lose their index (deleteMissing + upsert_queryable).
+                indexFields:
+                  - "monty:corr_id"
+                  - "monty:country_codes"
+                  - "monty:hazard_codes"
+                  - "roles"
+                  - "monty:impact_detail.type"
+                  - "monty:impact_detail.value"
+                  - "monty:impact_detail.category"
+                  - "monty:hazard_detail.severity_value"
                 deleteMissing: true
                 configMapRef:
                   name: montandon-eoapi-stac-queryables
@@ -136,6 +146,11 @@ spec:
 
         stac-auth-proxy:
           enabled: true
+          # Pinned: v1.4.0 (chart 0.18) always validates the token `iss` against the OIDC
+          # issuer, and GO external tokens carry no `iss` -> every token would be rejected.
+          # Unpin once go-api issues tokens with `iss` and the old ones have expired.
+          image:
+            tag: "v1.3.1"
           startupProbe:
             httpGet:
               path: /stac/healthz
