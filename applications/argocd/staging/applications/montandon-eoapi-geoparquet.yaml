@@ -10,12 +10,12 @@ spec:
   source:
     repoURL: https://github.com/developmentseed/pgstac-geoparquet-exporter.git
     path: charts/pgstac-geoparquet-exporter
-    targetRevision: v0.3.3
+    targetRevision: v0.3.4
     helm:
       valuesObject:
         fullnameOverride: montandon-eoapi-geoparquet
         image:
-          tag: "0.3.3"
+          tag: "0.3.4"
         stacApiUrl: https://montandon-eoapi-stage.ifrc.org/stac
         # Created by the montandon-eoapi chart, annotated with its workload identity
         serviceAccountName: montandon-eoapi
@@ -33,6 +33,8 @@ spec:
         storage:
           outputPath: abfs://montandon-eoapi-staging-geoparquet-container@montystaging6757.dfs.core.windows.net
         jobs:
+          # Retry once on a real crash (e.g. OOM); each retry re-runs the whole export.
+          backoffLimit: 1
           complete:
             resources:
               requests:
@@ -51,6 +53,10 @@ spec:
                 cpu: "1"
         exportConfig:
           exportAll: true
+          failOnCollectionError: false
+          settings:
+            chunk_size: 5000
+            statement_timeout: 3600000
         extraEnv:
           # The DB enforces statement_timeout=60s; lift it for the export jobs
           - name: PGOPTIONS
