@@ -11,7 +11,7 @@ spec:
     repoURL: ghcr.io/ifrcgo
     chart: ifrcgo-helm
     # TODO: do we need to switch to a master-build chart tag
-    targetRevision: 2.0.1-f820e41
+    targetRevision: 2.0.2-e17e168
     helm:
       valueFiles:
         - values/traefik.yaml
