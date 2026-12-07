@@ -5,13 +5,13 @@
 # service account. It drops probes, ports, lifecycle hooks, init containers, other
 # containers, pod (anti-)affinity, topology spread, readiness gates and priority, and
 # gets its own labels so the deployment's Services and controllers ignore it.
-# The Job fails after 24h (activeDeadlineSeconds), which deletes its pod, and is removed
-# 5 minutes later (ttlSecondsAfterFinished). Unless --evictable is given, the pod is marked
-# not safe to evict, so the cluster autoscaler doesn't remove its node before then.
+# The Job fails after --deadline (activeDeadlineSeconds, default 24h), which deletes its pod,
+# and is removed after a cleanup delay of 1% of the deadline, between 1 and 10 minutes
+# (ttlSecondsAfterFinished). Unless --evictable is given, the pod is marked not safe to evict,
+# so the cluster autoscaler doesn't remove its node before then.
 set -euo pipefail
 
-DEADLINE_SECONDS=86400
-TTL_SECONDS=300
+DEFAULT_DEADLINE=24h
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
   B=$'\e[1m' DIM=$'\e[2m' RED=$'\e[31m' GRN=$'\e[32m' YLW=$'\e[33m' BLU=$'\e[34m' CYN=$'\e[36m' RST=$'\e[0m'
@@ -35,6 +35,8 @@ Usage: $(basename "$0") [options] <namespace> <deployment> [container]
 
 Options:
   --context NAME          kube context (default: current context)
+  --deadline DURATION     how long the Job lives, e.g. 30m, 8h, 1h30m, 2d or seconds
+                          (default: $DEFAULT_DEADLINE)
   --cpu VALUE             CPU request and limit (e.g. 500m)
   --memory VALUE          memory request and limit (e.g. 1Gi)
   --cpu-request VALUE     CPU request only
@@ -42,7 +44,7 @@ Options:
   --memory-request VALUE  memory request only
   --memory-limit VALUE    memory limit only
   --evictable             let the cluster autoscaler evict the pod to scale its node down
-                          (default: the pod stays until deleted or the 24h deadline)
+                          (default: the pod stays until deleted or the deadline)
   --tmux                  open the shell in tmux, installing it with apt-get if missing;
                           a dropped connection then doesn't kill running commands
   --print                 print the Job manifest and exit, without changing the cluster
@@ -60,11 +62,12 @@ usage_err() {
 
 PRINT=0 EVICTABLE=0 USE_TMUX=0
 RERUN=$(printf '%q ' "$0" "$@")
-CTX='' CPU='' MEMORY='' CPU_REQUEST='' CPU_LIMIT='' MEMORY_REQUEST='' MEMORY_LIMIT=''
+CTX='' DEADLINE=$DEFAULT_DEADLINE CPU='' MEMORY='' CPU_REQUEST='' CPU_LIMIT='' MEMORY_REQUEST='' MEMORY_LIMIT=''
 set_opt() {
   [[ -n "$2" && "$2" != -* ]] || usage_err "$1 needs a value"
   case "$1" in
     --context) CTX=$2 ;;
+    --deadline) DEADLINE=$2 ;;
     --cpu) CPU=$2 ;;
     --memory) MEMORY=$2 ;;
     --cpu-request) CPU_REQUEST=$2 ;;
@@ -83,7 +86,7 @@ while (($#)); do
     --evictable) EVICTABLE=1 ;;
     --tmux) USE_TMUX=1 ;;
     --*=*) set_opt "${1%%=*}" "${1#*=}" ;;
-    --context | --cpu | --memory | --cpu-request | --cpu-limit | --memory-request | --memory-limit)
+    --context | --deadline | --cpu | --memory | --cpu-request | --cpu-limit | --memory-request | --memory-limit)
       set_opt "$1" "${2:-}"
       shift
       ;;
@@ -105,6 +108,42 @@ MEMORY_REQUEST=${MEMORY_REQUEST:-$MEMORY}
 MEMORY_LIMIT=${MEMORY_LIMIT:-$MEMORY}
 safe_to_evict=false
 ((EVICTABLE)) && safe_to_evict=true
+
+# "1h30m" -> 5400. Accepts d/h/m/s units or a plain number of seconds.
+to_seconds() {
+  local rest=$1 total=0 n unit
+  [[ "$rest" =~ ^[0-9]+$ ]] && {
+    echo $((10#$rest))
+    return
+  }
+  [[ "$rest" =~ ^([0-9]+[dhms])+$ ]] || return 1
+  while [[ "$rest" =~ ^([0-9]+)([dhms])(.*)$ ]]; do
+    n=$((10#${BASH_REMATCH[1]})) unit=${BASH_REMATCH[2]} rest=${BASH_REMATCH[3]}
+    case "$unit" in
+      d) total=$((total + n * 86400)) ;;
+      h) total=$((total + n * 3600)) ;;
+      m) total=$((total + n * 60)) ;;
+      s) total=$((total + n)) ;;
+    esac
+  done
+  echo "$total"
+}
+if ! DEADLINE_SECONDS=$(to_seconds "$DEADLINE") || ((DEADLINE_SECONDS <= 0)); then
+  usage_err "--deadline needs a positive duration like 30m, 8h, 1h30m or 2d (got: $DEADLINE)"
+fi
+# 5400 -> "1h30m"
+fmt_duration() {
+  local t=$1 out=''
+  ((t / 86400)) && out+="$((t / 86400))d"
+  ((t % 86400 / 3600)) && out+="$((t % 86400 / 3600))h"
+  ((t % 3600 / 60)) && out+="$((t % 3600 / 60))m"
+  ((t % 60)) && out+="$((t % 60))s"
+  echo "${out:-0s}"
+}
+# Cleanup delay after the Job finishes: 1% of the deadline, between 1 and 10 minutes.
+TTL_SECONDS=$((DEADLINE_SECONDS / 100))
+((TTL_SECONDS >= 60)) || TTL_SECONDS=60
+((TTL_SECONDS <= 600)) || TTL_SECONDS=600
 
 # Pin the context so every call, and the printed delete command, hit the same cluster.
 CTX=${CTX:-$(kubectl config current-context)}
@@ -179,6 +218,7 @@ pvcs=$(jq -r '[.volumes[]? | select(.persistentVolumeClaim) | .persistentVolumeC
 info "Context ${B}$CTX${RST}${BLU}, namespace ${B}$NS${RST}${BLU}, deployment ${B}$DEPLOY${RST}${BLU}, container ${B}$CONTAINER${RST}"
 info "Job ${B}$JOB${RST}${BLU} ${DIM}($image)${RST}"
 info "Resources ${DIM}$resources${RST}"
+info "Deadline ${B}$(fmt_duration "$DEADLINE_SECONDS")${RST}${BLU} ${DIM}(Job removed $(fmt_duration "$TTL_SECONDS") after it ends)${RST}"
 [[ -z "$pvcs" ]] || warn "Mounts PVCs ${B}$pvcs${RST}${YLW}: writes change live data, RWO volumes on another node won't attach"
 [[ "$(jq -r '.hostNetwork // false' <<<"$pod_spec")" != true ]] || warn "Uses hostNetwork: processes you start bind on the node"
 
@@ -224,14 +264,18 @@ if [[ -n "$existing" ]]; then
     warn "Job ${B}$JOB${RST}${YLW} already exists (${B}$state${RST}${YLW}, container: ${B}$src_container${RST}${YLW})"
     # "field|existing|requested" for each setting that differs between the existing and the requested Job.
     config_diff=$(jq -rn --argjson old "$existing" --argjson new "$manifest" '
-      def summary: .spec.template as $t | $t.spec.containers[0] as $c | {
+      def dur: if . == null then null else
+        [(. / 86400 | floor | select(. > 0) | "\(.)d"), (. % 86400 / 3600 | floor | select(. > 0) | "\(.)h"),
+         (. % 3600 / 60 | floor | select(. > 0) | "\(.)m"), (. % 60 | select(. > 0) | "\(.)s")] | join("") end;
+      def summary: .spec.activeDeadlineSeconds as $deadline | .spec.template as $t | $t.spec.containers[0] as $c | {
         "container": $c.name,
         "image": $c.image,
         "cpu request": $c.resources.requests.cpu,
         "cpu limit": $c.resources.limits.cpu,
         "memory request": $c.resources.requests.memory,
         "memory limit": $c.resources.limits.memory,
-        "safe-to-evict": $t.metadata.annotations["cluster-autoscaler.kubernetes.io/safe-to-evict"]
+        "safe-to-evict": $t.metadata.annotations["cluster-autoscaler.kubernetes.io/safe-to-evict"],
+        "deadline": ($deadline | dur)
       } | map_values(. // "-" | tostring);
       ($old | summary) as $o | ($new | summary) as $n
       | $n | keys_unsorted[] | select($o[.] != $n[.]) | "\(.)|\($o[.])|\($n[.])"')

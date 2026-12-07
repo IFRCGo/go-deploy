@@ -21,6 +21,7 @@ Requires `kubectl` and `jq`, and an interactive terminal.
 | Option | Sets |
 |---|---|
 | `--context NAME` | kube context (default: current context) |
+| `--deadline DURATION` | how long the Job lives, e.g. `30m`, `8h`, `1h30m`, `2d` or seconds (default: `24h`) |
 | `--cpu` / `--memory` | request and limit |
 | `--cpu-request` / `--memory-request` | request only |
 | `--cpu-limit` / `--memory-limit` | limit only |
@@ -63,6 +64,6 @@ The Job keeps running after a disconnect. Rerun the script and pick `[r]euse` to
 
 ### Cleanup and deadline
 
-- The Job fails 24h after it starts, which deletes its pod. Kubernetes removes the Job 5 minutes later, so nothing is left behind.
+- The Job fails when the deadline passes (`--deadline`, default 24h), which deletes its pod. Kubernetes removes the Job after a cleanup delay of 1% of the deadline, between 1 and 10 minutes (10 minutes for the default), so nothing is left behind.
 - The script shows the deadline when the shell opens, and prints it with the delete command when you exit. `kubectl delete job <deployment>-shell` removes the Job and its pod.
 - The pod has the annotation `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"`, so the cluster autoscaler doesn't remove its node while the shell runs. A forgotten shell keeps its node up until the deadline. `--evictable` sets the annotation to `"true"`; the autoscaler may then kill the shell to scale the node down.
