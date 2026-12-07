@@ -1,0 +1,77 @@
+{
+  "apiVersion": "batch/v1",
+  "kind": "Job",
+  "metadata": {
+    "name": "web-shell",
+    "namespace": "demo",
+    "labels": {
+      "app.kubernetes.io/name": "deploy-shell"
+    },
+    "annotations": {
+      "deploy-shell/deployment": "web",
+      "deploy-shell/container": "sidecar"
+    }
+  },
+  "spec": {
+    "backoffLimit": 0,
+    "activeDeadlineSeconds": 86400,
+    "ttlSecondsAfterFinished": 600,
+    "template": {
+      "metadata": {
+        "labels": {
+          "app.kubernetes.io/name": "deploy-shell"
+        },
+        "annotations": {
+          "cluster-autoscaler.kubernetes.io/safe-to-evict": "false"
+        }
+      },
+      "spec": {
+        "serviceAccountName": "web",
+        "securityContext": {
+          "runAsNonRoot": true
+        },
+        "nodeSelector": {
+          "kubernetes.io/os": "linux"
+        },
+        "tolerations": [
+          {
+            "key": "dedicated",
+            "value": "web",
+            "effect": "NoSchedule"
+          }
+        ],
+        "containers": [
+          {
+            "name": "sidecar",
+            "image": "example.org/proxy:1.0",
+            "resources": {
+              "requests": {
+                "cpu": "50m"
+              }
+            },
+            "volumeMounts": [
+              {
+                "name": "cache",
+                "mountPath": "/cache"
+              }
+            ],
+            "command": [
+              "sleep",
+              "infinity"
+            ]
+          }
+        ],
+        "volumes": [
+          {
+            "name": "cache",
+            "emptyDir": {
+              "sizeLimit": "1Gi"
+            }
+          }
+        ],
+        "restartPolicy": "Never",
+        "terminationGracePeriodSeconds": 5
+      }
+    }
+  }
+}

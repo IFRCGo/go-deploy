@@ -1,0 +1,58 @@
+{
+  "apiVersion": "apps/v1",
+  "kind": "Deployment",
+  "metadata": {"name": "worker", "namespace": "demo"},
+  "spec": {
+    "template": {
+      "spec": {
+        "serviceAccountName": "worker",
+        "automountServiceAccountToken": false,
+        "securityContext": {"runAsUser": 1000},
+        "affinity": {
+          "nodeAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": {
+              "nodeSelectorTerms": [
+                {
+                  "matchExpressions": [
+                    {"key": "example.org/disk", "operator": "In", "values": ["ssd"]}
+                  ]
+                }
+              ]
+            }
+          },
+          "podAffinity": {
+            "preferredDuringSchedulingIgnoredDuringExecution": [
+              {"weight": 50, "podAffinityTerm": {"topologyKey": "kubernetes.io/hostname"}}
+            ]
+          }
+        },
+        "containers": [
+          {
+            "name": "worker",
+            "image": "python:3.11-slim",
+            "command": ["python", "-m", "worker"],
+            "env": [{"name": "WORKERS", "value": "4"}],
+            "readinessProbe": {"exec": {"command": ["test", "-f", "/tmp/ok"]}},
+            "resources": {
+              "requests": {"cpu": "100m", "memory": "256Mi"},
+              "limits": {"cpu": "2", "memory": "1Gi"}
+            },
+            "volumeMounts": [
+              {"name": "scratch", "mountPath": "/tmp"},
+              {"name": "scratch", "mountPath": "/cache", "subPath": "cache"},
+              {"name": "secrets", "mountPath": "/etc/worker", "readOnly": true},
+              {"name": "data", "mountPath": "/data"}
+            ]
+          }
+        ],
+        "volumes": [
+          {"name": "scratch", "emptyDir": {}},
+          {"name": "secrets", "secret": {"secretName": "app-secrets"}},
+          {"name": "data", "persistentVolumeClaim": {"claimName": "worker-data"}}
+        ],
+        "restartPolicy": "Always",
+        "terminationGracePeriodSeconds": 30
+      }
+    }
+  }
+}

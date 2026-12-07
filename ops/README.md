@@ -4,18 +4,18 @@ Helper scripts run by hand, not by CI.
 
 | Script | Purpose |
 |---|---|
-| [`deploy-shell.sh`](./deploy-shell.sh) | Open a shell in a throwaway Job pod cloned from a deployment |
+| [`deploy_shell.py`](./deploy_shell.py) | Open a shell in a throwaway Job pod cloned from a deployment |
 
-## deploy-shell.sh
+## deploy_shell.py
 
 Starts a Job whose pod uses a deployment's pod template (same image, env, volume mounts and service account) and runs `sleep infinity`, then opens a shell in it. Use it to run one-off commands (e.g. Django management commands) without touching the running pods.
 
-Requires `kubectl` and `jq`, and an interactive terminal.
+Requires `kubectl`, Python 3.11+ and an interactive terminal. The script uses only the Python standard library. Run it directly, which uses [uv](https://docs.astral.sh/uv/) through its shebang, or with `python3 ops/deploy_shell.py`.
 
 ```bash
-./ops/deploy-shell.sh <namespace> <deployment> [container]
-./ops/deploy-shell.sh --cpu 500m --memory 1Gi <namespace> <deployment>
-./ops/deploy-shell.sh --print <namespace> <deployment>   # print the Job manifest only
+./ops/deploy_shell.py <namespace> <deployment> [container]
+./ops/deploy_shell.py --cpu 500m --memory 1Gi <namespace> <deployment>
+./ops/deploy_shell.py --print <namespace> <deployment>   # print the Job manifest only
 ```
 
 | Option | Sets |
@@ -38,7 +38,7 @@ The Job is named `<deployment>-shell`. If it already exists, the script asks whe
 `kubectl exec` sessions can drop (network blips, idle timeouts, laptop sleep), and a dropped session kills the command running in it. For anything long (migrations, imports, backfills), use `--tmux`:
 
 ```bash
-./ops/deploy-shell.sh --tmux <namespace> <deployment>
+./ops/deploy_shell.py --tmux <namespace> <deployment>
 ```
 
 - If the image has no tmux, the script installs it with `apt-get` (Debian/Ubuntu images, container running as root, network access to the package mirrors). If that fails, it opens a plain shell.
@@ -67,3 +67,13 @@ The Job keeps running after a disconnect. Rerun the script and pick `[r]euse` to
 - The Job fails when the deadline passes (`--deadline`, default 24h), which deletes its pod. Kubernetes removes the Job after a cleanup delay of 1% of the deadline, between 1 and 10 minutes (10 minutes for the default), so nothing is left behind.
 - The script shows the deadline when the shell opens, and prints it with the delete command when you exit. `kubectl delete job <deployment>-shell` removes the Job and its pod.
 - The pod has the annotation `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"`, so the cluster autoscaler doesn't remove its node while the shell runs. A forgotten shell keeps its node up until the deadline. `--evictable` sets the annotation to `"true"`; the autoscaler may then kill the shell to scale the node down.
+
+### Tests
+
+The tests in `tests/` run the script against a fake `kubectl` in a pseudo-terminal, so they need no cluster:
+
+```bash
+uv run --with pytest pytest ops/tests -q
+```
+
+`tests/fixtures/` holds deployments captured from a cluster (env values and annotations redacted) and the manifests the script builds from them.

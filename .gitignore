@@ -25,3 +25,6 @@ NOTES.md
 
 # infracost
 base-infrastructure/terraform/.infracost/
+
+# Python
+__pycache__/

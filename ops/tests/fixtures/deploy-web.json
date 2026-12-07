@@ -1,0 +1,78 @@
+{
+  "apiVersion": "apps/v1",
+  "kind": "Deployment",
+  "metadata": {"name": "web", "namespace": "demo"},
+  "spec": {
+    "template": {
+      "spec": {
+        "serviceAccountName": "web",
+        "securityContext": {"runAsNonRoot": true},
+        "nodeSelector": {"kubernetes.io/os": "linux"},
+        "tolerations": [{"key": "dedicated", "value": "web", "effect": "NoSchedule"}],
+        "affinity": {
+          "podAntiAffinity": {
+            "preferredDuringSchedulingIgnoredDuringExecution": [
+              {"weight": 100, "podAffinityTerm": {"topologyKey": "kubernetes.io/hostname"}}
+            ]
+          }
+        },
+        "topologySpreadConstraints": [
+          {
+            "maxSkew": 1,
+            "topologyKey": "kubernetes.io/hostname",
+            "whenUnsatisfiable": "ScheduleAnyway"
+          }
+        ],
+        "readinessGates": [{"conditionType": "example.org/ready"}],
+        "priorityClassName": "high",
+        "priority": 1000,
+        "preemptionPolicy": "PreemptLowerPriority",
+        "initContainers": [{"name": "migrate", "image": "example.org/app:1.0"}],
+        "containers": [
+          {
+            "name": "app",
+            "image": "example.org/app:1.0",
+            "command": ["app", "serve"],
+            "args": ["--port=8000"],
+            "env": [
+              {"name": "APP_MODE", "value": "demo"},
+              {
+                "name": "APP_TOKEN",
+                "valueFrom": {"secretKeyRef": {"name": "app-secrets", "key": "token"}}
+              }
+            ],
+            "envFrom": [
+              {"secretRef": {"name": "app-secrets"}},
+              {"configMapRef": {"name": "app-config"}}
+            ],
+            "ports": [{"containerPort": 8000}],
+            "livenessProbe": {"tcpSocket": {"port": 8000}},
+            "readinessProbe": {"tcpSocket": {"port": 8000}},
+            "startupProbe": {"tcpSocket": {"port": 8000}},
+            "lifecycle": {"preStop": {"exec": {"command": ["sleep", "5"]}}},
+            "resources": {"requests": {"cpu": "1", "memory": "2Gi"}, "limits": {"memory": "4Gi"}},
+            "volumeMounts": [
+              {"name": "config", "mountPath": "/etc/app", "readOnly": true},
+              {"name": "tmp", "mountPath": "/tmp"}
+            ]
+          },
+          {
+            "name": "sidecar",
+            "image": "example.org/proxy:1.0",
+            "args": ["--verbose"],
+            "ports": [{"containerPort": 8080}],
+            "resources": {"requests": {"cpu": "50m"}},
+            "volumeMounts": [{"name": "cache", "mountPath": "/cache"}]
+          }
+        ],
+        "volumes": [
+          {"name": "config", "configMap": {"name": "app-config"}},
+          {"name": "tmp", "emptyDir": {}},
+          {"name": "cache", "emptyDir": {"sizeLimit": "1Gi"}}
+        ],
+        "restartPolicy": "Always",
+        "terminationGracePeriodSeconds": 30
+      }
+    }
+  }
+}
