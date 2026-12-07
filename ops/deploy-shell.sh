@@ -243,10 +243,16 @@ create=1
 job_uid=''
 existing=$(k get job "$JOB" -o json --ignore-not-found)
 if [[ -n "$existing" ]]; then
-  IFS='|' read -r state src_deploy src_container old_uid old_safe_to_evict < <(jq -r '[
+  # FailureTarget/SuccessCriteriaMet precede Failed/Complete while the Job's pods are being removed.
+  IFS='|' read -r state src_deploy src_container old_uid old_safe_to_evict < <(jq -r --argjson now "$(date +%s)" '[
     (if .metadata.deletionTimestamp then "terminating"
-     else ([.status.conditions[]? | select((.type == "Complete" or .type == "Failed") and .status == "True")
-            | "finished (\(.reason // .type))"] | first // "active")
+     else ([.status.conditions[]?
+            | select((.type | IN("Complete", "Failed", "FailureTarget", "SuccessCriteriaMet")) and .status == "True")
+            | "finished (\(.reason // .type))"] | first)
+       // (if .status.startTime and .spec.activeDeadlineSeconds
+             and (.status.startTime | fromdateiso8601) + .spec.activeDeadlineSeconds <= $now
+           then "finished (deadline passed)" else null end)
+       // "active"
      end),
     (.metadata.annotations["deploy-shell/deployment"] // ""),
     (.metadata.annotations["deploy-shell/container"] // ""),
@@ -261,6 +267,13 @@ if [[ -n "$existing" ]]; then
     info "⏳ Existing Job is terminating, waiting for it to go..."
     k wait --for=delete "job/$JOB" --timeout=60s >/dev/null || die "Job ${B}$JOB${RST}${RED} still terminating after 60s"
   else
+    if [[ "$state" == active ]]; then
+      live_pods=$(k get pod -l "job-name=$JOB" -o json | jq -r --arg uid "$old_uid" '[.items[]
+        | select(.metadata.deletionTimestamp == null and any(.metadata.ownerReferences[]?; .uid == $uid)
+                 and (.status.phase == "Running" or .status.phase == "Pending"))] | length') ||
+        die "Can't read pods of Job ${B}$JOB${RST}${RED} (see error above)"
+      ((live_pods > 0)) || state="pod gone"
+    fi
     warn "Job ${B}$JOB${RST}${YLW} already exists (${B}$state${RST}${YLW}, container: ${B}$src_container${RST}${YLW})"
     # "field|existing|requested" for each setting that differs between the existing and the requested Job.
     config_diff=$(jq -rn --argjson old "$existing" --argjson new "$manifest" '
@@ -286,12 +299,17 @@ if [[ -n "$existing" ]]; then
       done <<<"$config_diff"
     fi
     can_reuse=0
-    if [[ "$state" == active && "$src_container" == "$CONTAINER" ]]; then
+    if [[ "$state" != active ]]; then
+      no_reuse_reason=$state
+    elif [[ "$src_container" != "$CONTAINER" ]]; then
+      no_reuse_reason="made for container $src_container"
+    else
       can_reuse=1
       [[ -z "$config_diff" ]] || warn "Reusing keeps the existing config; delete and recreate to apply the requested one"
       read -rp "${CYN}❓ [r]euse / [d]elete and recreate / [q]uit? ${RST}" choice || choice=q
-    else
-      read -rp "${CYN}❓ Can't reuse (finished or other container). [d]elete and recreate / [q]uit? ${RST}" choice || choice=q
+    fi
+    if ((!can_reuse)); then
+      read -rp "${CYN}❓ Can't reuse ($no_reuse_reason). [d]elete and recreate / [q]uit? ${RST}" choice || choice=q
     fi
     case "$choice" in
       r | R)
