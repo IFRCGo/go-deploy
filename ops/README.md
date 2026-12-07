@@ -4,18 +4,18 @@ Helper scripts run by hand, not by CI.
 
 | Script | Purpose |
 |---|---|
-| [`deploy-shell.sh`](./deploy-shell.sh) | Open a shell in a throwaway pod cloned from a deployment |
+| [`deploy-shell.sh`](./deploy-shell.sh) | Open a shell in a throwaway Job pod cloned from a deployment |
 
 ## deploy-shell.sh
 
-Starts a pod from a deployment's pod template (same image, env, volume mounts and service account) that runs `sleep infinity`, then opens a shell in it. Use it to run one-off commands (e.g. Django management commands) without touching the running pods.
+Starts a Job whose pod uses a deployment's pod template (same image, env, volume mounts and service account) and runs `sleep infinity`, then opens a shell in it. Use it to run one-off commands (e.g. Django management commands) without touching the running pods.
 
 Requires `kubectl` and `jq`, and an interactive terminal.
 
 ```bash
 ./ops/deploy-shell.sh <namespace> <deployment> [container]
 ./ops/deploy-shell.sh --cpu 500m --memory 1Gi <namespace> <deployment>
-./ops/deploy-shell.sh --print <namespace> <deployment>   # print the pod manifest only
+./ops/deploy-shell.sh --print <namespace> <deployment>   # print the Job manifest only
 ```
 
 | Option | Sets |
@@ -24,11 +24,35 @@ Requires `kubectl` and `jq`, and an interactive terminal.
 | `--cpu` / `--memory` | request and limit |
 | `--cpu-request` / `--memory-request` | request only |
 | `--cpu-limit` / `--memory-limit` | limit only |
-| `--print` | print the pod manifest and exit, without changing the cluster |
+| `--evictable` | let the cluster autoscaler evict the pod to scale its node down (default: the pod stays until deleted or the deadline) |
+| `--tmux` | open the shell in tmux, installing it with `apt-get` if missing |
+| `--print` | print the Job manifest and exit, without changing the cluster |
 
 Resources not given keep the deployment's values. The `*-request` / `*-limit` options take precedence over `--cpu` / `--memory`.
 
-The pod is named `<deployment>-shell`. If it already exists, the script asks whether to reuse it or delete and recreate it. It refuses to touch a pod with that name that it didn't create for the same deployment.
+The Job is named `<deployment>-shell`. If it already exists, the script asks whether to reuse it or delete and recreate it. It refuses to touch a Job with that name that it didn't create for the same deployment.
+
+### Long-running commands
+
+`kubectl exec` sessions can drop (network blips, idle timeouts, laptop sleep), and a dropped session kills the command running in it. For anything long (migrations, imports, backfills), use `--tmux`:
+
+```bash
+./ops/deploy-shell.sh --tmux <namespace> <deployment>
+```
+
+- If the image has no tmux, the script installs it with `apt-get` (Debian/Ubuntu images, container running as root, network access to the package mirrors). If that fails, it opens a plain shell.
+- Detach with `Ctrl-b d`. Commands in the session keep running after a detach or a dropped connection.
+- Rerun the same command and pick `[r]euse` to get back into the same session.
+- tmux is installed in the container's filesystem only, so a recreated Job installs it again.
+
+Without tmux, detach long commands with `nohup`:
+
+```bash
+nohup python manage.py <command> > /tmp/out.log 2>&1 &
+tail -f /tmp/out.log
+```
+
+The Job keeps running after a disconnect. Rerun the script and pick `[r]euse` to get back in.
 
 ### What differs from the app pods
 
@@ -36,4 +60,9 @@ The pod is named `<deployment>-shell`. If it already exists, the script asks whe
 - Pod (anti-)affinity, topology spread constraints, readiness gates and priority class are dropped so the pod can schedule next to the app pods.
 - PVCs mounted by the container are mounted in the shell pod too. Writes change live data, and an RWO volume attached on another node won't attach.
 - The image needs `sleep` and `sh`. For distroless images, use `kubectl debug` instead.
-- Kubernetes stops the pod after 24h, but the pod object stays until deleted. The script prints the delete command when you exit the shell.
+
+### Cleanup and deadline
+
+- The Job fails 24h after it starts, which deletes its pod. Kubernetes removes the Job 5 minutes later, so nothing is left behind.
+- The script shows the deadline when the shell opens, and prints it with the delete command when you exit. `kubectl delete job <deployment>-shell` removes the Job and its pod.
+- The pod has the annotation `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"`, so the cluster autoscaler doesn't remove its node while the shell runs. A forgotten shell keeps its node up until the deadline. `--evictable` sets the annotation to `"true"`; the autoscaler may then kill the shell to scale the node down.
