@@ -15,7 +15,7 @@
   "spec": {
     "backoffLimit": 0,
     "activeDeadlineSeconds": 28800,
-    "ttlSecondsAfterFinished": 288,
+    "ttlSecondsAfterFinished": 300,
     "template": {
       "metadata": {
         "labels": {

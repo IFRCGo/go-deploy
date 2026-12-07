@@ -10,9 +10,9 @@ service account. It drops probes, ports, lifecycle hooks, init containers, other
 containers, pod (anti-)affinity, topology spread, readiness gates and priority, and
 gets its own labels so the deployment's Services and controllers ignore it.
 The Job fails after --deadline (activeDeadlineSeconds, default 24h), which deletes its pod,
-and is removed after a cleanup delay of 1% of the deadline, between 1 and 10 minutes
-(ttlSecondsAfterFinished). Unless --evictable is given, the pod is marked not safe to evict,
-so the cluster autoscaler doesn't remove its node before then.
+and is removed after a cleanup delay of 1% of the deadline, rounded to whole minutes and
+between 1 and 10 minutes (ttlSecondsAfterFinished). Unless --evictable is given, the pod is
+marked not safe to evict, so the cluster autoscaler doesn't remove its node before then.
 """
 
 import copy
@@ -66,6 +66,12 @@ apt-get update -qq >/dev/null && apt-get install -y -qq --no-install-recommends 
 """
 SHELL_CMD = "command -v bash >/dev/null && exec bash || exec sh"
 TMUX_SHELL_CMD = 'export TERM="${TERM:-xterm-256color}"; exec tmux -u new-session -A -s deploy-shell "$(command -v bash || command -v sh)"'
+# Puts the terminal back in a usable state after kubectl exec returns, e.g. when a dropped
+# connection leaves a tmux screen on it. Entering the alternate screen before leaving it makes
+# the leave a no-op on the normal screen (it would otherwise restore an older saved cursor).
+# The scroll region reset moves the cursor home, so it runs between cursor save and restore.
+# Then it shows the cursor and resets text attributes. Scrollback stays as it is.
+TERMINAL_RESTORE = "\x1b[?1049h\x1b[?1049l\x1b7\x1b[r\x1b8\x1b[?25h\x1b[0m"
 
 
 class C:
@@ -105,8 +111,8 @@ def out(line: str = "") -> None:
     print(line, flush=True)
 
 
-def info(msg: str) -> None:
-    out(f"{C.BLU}🔹 {msg}{C.RST}")
+def info(msg: str, icon: str = "🔹") -> None:
+    out(f"{C.BLU}{icon} {msg}{C.RST}")
 
 
 def ok(msg: str) -> None:
@@ -218,20 +224,37 @@ def parse_duration(text: str) -> int | None:
     )
 
 
-def fmt_duration(seconds: int) -> str:
-    """5400 -> "1h30m"."""
+def duration_parts(seconds: int) -> list[tuple[int, str]]:
+    """Nonzero (count, unit) pairs; hours up to 48h, days only beyond."""
+    days = seconds // 86400 if seconds > 48 * 3600 else 0
+    rest = seconds - days * 86400
     parts = [
-        (seconds // 86400, "d"),
-        (seconds % 86400 // 3600, "h"),
-        (seconds % 3600 // 60, "m"),
-        (seconds % 60, "s"),
+        (days, "d"),
+        (rest // 3600, "h"),
+        (rest % 3600 // 60, "m"),
+        (rest % 60, "s"),
     ]
-    return "".join(f"{n}{unit}" for n, unit in parts if n) or "0s"
+    return [(n, unit) for n, unit in parts if n]
+
+
+def fmt_duration(seconds: int) -> str:
+    """5400 -> "1h30m", 129600 -> "36h", 216000 -> "2d12h"."""
+    return "".join(f"{n}{unit}" for n, unit in duration_parts(seconds)) or "0s"
+
+
+def fmt_time_left(seconds: int) -> str:
+    """45 -> "45s", 3900 -> "1h 5m": seconds only under a minute."""
+    if seconds < 60:
+        return f"{max(seconds, 0)}s"
+    parts = duration_parts(seconds - seconds % 60)
+    return " ".join(f"{n}{unit}" for n, unit in parts)
 
 
 def cleanup_delay(deadline_seconds: int) -> int:
-    """Cleanup delay after the Job finishes: 1% of the deadline, between 1 and 10 minutes."""
-    return min(max(deadline_seconds // 100, 60), 600)
+    """Cleanup delay after the Job finishes: 1% of the deadline, rounded to whole minutes,
+    between 1 and 10 minutes."""
+    minutes = (deadline_seconds // 100 + 30) // 60
+    return min(max(minutes, 1), 10) * 60
 
 
 class Resources(NamedTuple):
@@ -368,12 +391,13 @@ def to_json(obj: Any) -> str:
 
 
 def resources_summary(container: dict[str, Any]) -> str:
-    """Like "requests: cpu=1 memory=2Gi, limits: memory=4Gi", "-" for an empty side."""
+    """Like "requests: cpu=1 memory=2Gi, limits: memory=4Gi", "-" for an empty side.
+    cpu comes first, then memory, then other resources in their order."""
 
     def fmt(values: Any) -> str:
-        return (
-            " ".join(f"{k}={display_str(v)}" for k, v in (values or {}).items()) or "-"
-        )
+        order = {"cpu": 0, "memory": 1}
+        items = sorted((values or {}).items(), key=lambda kv: order.get(kv[0], 2))
+        return " ".join(f"{k}={display_str(v)}" for k, v in items) or "-"
 
     res = container.get("resources") or {}
     return f"requests: {fmt(res.get('requests'))}, limits: {fmt(res.get('limits'))}"
@@ -507,8 +531,22 @@ def pod_problem(status: PodStatus) -> str:
     return ""
 
 
-def deadline_info(job: dict[str, Any], now: int) -> tuple[str, str] | None:
-    """("Mon 15:48", "23h 59m") in local time, from the Job's start time and activeDeadlineSeconds."""
+def deadline_exceeded(job: dict[str, Any], now: int) -> bool:
+    return job_state(job, now) in (
+        "finished (DeadlineExceeded)",
+        "finished (deadline passed)",
+    )
+
+
+class Deadline(NamedTuple):
+    at: str
+    left: str
+    end: int
+
+
+def deadline_info(job: dict[str, Any], now: int) -> Deadline | None:
+    """("Mon 15:48", "23h 59m", end epoch) in local time, from the Job's start time and
+    activeDeadlineSeconds."""
     start, deadline = (
         dig(job, "status", "startTime"),
         dig(job, "spec", "activeDeadlineSeconds"),
@@ -516,9 +554,8 @@ def deadline_info(job: dict[str, Any], now: int) -> tuple[str, str] | None:
     if not start or deadline is None:
         return None
     end = parse_time(start) + deadline
-    left = max(end - now, 0)
     at = time.strftime("%a %H:%M", time.localtime(end))
-    return at, f"{left // 3600}h {left % 3600 // 60}m"
+    return Deadline(at, fmt_time_left(end - now), end)
 
 
 def rerun_command(argv: list[str]) -> str:
@@ -557,10 +594,15 @@ class Kube:
 
 
 def run_kubectl(
-    argv: list[str], input: str | None = None, stdout: int | None = subprocess.PIPE
+    argv: list[str],
+    input: str | None = None,
+    stdout: int | None = subprocess.PIPE,
+    stderr: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
     try:
-        return subprocess.run(argv, input=input, stdout=stdout, text=True, check=False)
+        return subprocess.run(
+            argv, input=input, stdout=stdout, stderr=stderr, text=True, check=False
+        )
     except FileNotFoundError:
         raise die("kubectl not found on PATH") from None
 
@@ -603,24 +645,42 @@ class CleanupHint:
     tmux_ready: bool = False
     safe_to_evict: str = ""
     deadline_at: str = ""
+    deadline_end: int = 0
+    cleanup_seconds: int = 0
+    deadline_passed: bool = False
 
     def print(self) -> None:
+        passed = self.deadline_passed or (
+            self.deadline_end > 0 and time.time() >= self.deadline_end
+        )
+        delete = (
+            f"{C.B}kubectl --context {self.context} -n {self.namespace} "
+            f"delete job {self.job} --cascade=foreground{C.RST}"
+        )
+        if passed:
+            within = fmt_duration(self.cleanup_seconds) if self.cleanup_seconds else ""
+            out(
+                f"\n{C.YLW}⌛ Deadline passed: Kubernetes removes the Job "
+                f"{f'within {within}' if within else 'soon'}. To delete it now:{C.RST}"
+            )
+            out(delete)
+            return
         if self.tmux_ready:
             out(
-                f"\n{C.CYN}🪟 Detached from tmux? Your session keeps running. Reattach (pick [r]euse):{C.RST}"
+                f"\n{C.CYN}🪟 Detached from tmux? Your session keeps running. "
+                f"Reattach (pick [r]euse):{C.RST}"
             )
             out(f"{C.B}{self.rerun}{C.RST}")
         out(f"\n{C.YLW}🧹 Delete the Job (and its pod) when done:{C.RST}")
-        out(
-            f"{C.B}kubectl --context {self.context} -n {self.namespace} delete job {self.job}{C.RST}"
-        )
+        out(delete)
         if not self.deadline_at:
             return
         if self.safe_to_evict == "true":
             out(f"{C.DIM}Otherwise it self-destructs at {self.deadline_at}.{C.RST}")
         else:
             out(
-                f"{C.DIM}Otherwise it self-destructs at {self.deadline_at}, keeping its node busy until then.{C.RST}"
+                f"{C.DIM}Otherwise it self-destructs at {self.deadline_at}, "
+                f"keeping its node busy until then.{C.RST}"
             )
 
 
@@ -647,10 +707,8 @@ def print_header(t: Target, deadline_seconds: int, ttl_seconds: int) -> None:
     pod_spec = t.manifest["spec"]["template"]["spec"]
     first = dig(pod_spec, "containers", 0) or {}
     pvcs = " ".join(pvc_names(pod_spec))
-    info(
-        f"Context {B}{t.k.context}{RST}{BLU}, namespace {B}{t.k.namespace}{RST}{BLU}, "
-        f"deployment {B}{t.deployment}{RST}{BLU}, container {B}{t.container}{RST}"
-    )
+    info(f"Context {B}{t.k.context}{RST}{BLU}, namespace {B}{t.k.namespace}{RST}")
+    info(f"Deployment {B}{t.deployment}{RST}{BLU}, container {B}{t.container}{RST}")
     info(f"Job {B}{t.job}{RST}{BLU} {DIM}({display_str(first.get('image'))}){RST}")
     info(f"Resources {DIM}{resources_summary(first)}{RST}")
     info(
@@ -677,7 +735,7 @@ def handle_existing(t: Target, existing: dict[str, Any], hint: CleanupHint) -> s
         )
     state = job_state(existing, int(time.time()))
     if state == "terminating":
-        info("⏳ Existing Job is terminating, waiting for it to go...")
+        info("Existing Job is terminating, waiting for it to go...", "⏳")
         waited = t.k.run(
             "wait",
             "--for=delete",
@@ -734,14 +792,14 @@ def handle_existing(t: Target, existing: dict[str, Any], hint: CleanupHint) -> s
         return old_uid
     if choice in ("d", "D"):
         return ""
-    info("👋 Nothing changed")
+    info("Nothing changed", "👋")
     raise Abort(0)
 
 
 def create_job(t: Target, replace: bool, evictable: bool, hint: CleanupHint) -> str:
     """Creates the Job, deleting the existing one first if replace; returns its uid."""
     # Server-side validation with a generated name, so a bad manifest fails before the old Job is deleted.
-    info("🔎 Validating Job spec...")
+    info("Validating Job spec...", "🔎")
     dry_run = t.k.run(
         "create",
         "--dry-run=server",
@@ -758,7 +816,7 @@ def create_job(t: Target, replace: bool, evictable: bool, hint: CleanupHint) -> 
     if replace:
         found = t.k.run("get", "job", t.job, "-o", "name", "--ignore-not-found")
         if found.returncode == 0 and found.stdout.strip():
-            info("🗑️  Deleting existing Job and its pod...")
+            info("Deleting existing Job and its pod...", "🗑️ ")
             t.k.check(
                 "delete",
                 "job",
@@ -773,7 +831,7 @@ def create_job(t: Target, replace: bool, evictable: bool, hint: CleanupHint) -> 
         warn(
             "Evictable: the cluster autoscaler may kill the shell to scale its node down"
         )
-    info("🚀 Creating Job...")
+    info("Creating Job...", "🚀")
     created = t.k.run(
         "create",
         "-f",
@@ -790,14 +848,14 @@ def create_job(t: Target, replace: bool, evictable: bool, hint: CleanupHint) -> 
 
 def wait_for_pod(t: Target, job_uid: str) -> str:
     """Polls until the Job's pod is ready; returns its name."""
-    info("⏳ Waiting for pod to be ready...")
+    info("Waiting for pod to be ready...", "⏳")
     status = PodStatus()
     give_up = time.monotonic() + WAIT_TIMEOUT
     while time.monotonic() < give_up:
         job = t.k.get_json("job", t.job, what=f"Job {C.B}{t.job}{C.RST}{C.RED}")
         failure = job_failure(job)
         if failure:
-            raise die(f"Job failed ({failure}). Check: {t.describe('job', t.job)}")
+            raise die(f"Job failed ({failure}).\nCheck: {t.describe('job', t.job)}")
 
         status = select_pod(t.get_pods(), job_uid)
         if status.ready == "True":
@@ -806,17 +864,17 @@ def wait_for_pod(t: Target, job_uid: str) -> str:
         problem = pod_problem(status)
         if problem == "exited":
             raise die(
-                f"Pod exited (phase {status.phase}); the image may lack sleep. "
+                f"Pod exited (phase {status.phase}); the image may lack sleep.\n"
                 f"Check: {t.describe('pod', status.name)}"
             )
         if problem == "cant-start":
             raise die(
-                f"Pod can't start ({status.reason}). "
+                f"Pod can't start ({status.reason}).\n"
                 f"Check: {t.describe('pod', status.name)}"
             )
         time.sleep(POLL_INTERVAL)
     raise die(
-        f"Pod not ready after {WAIT_TIMEOUT}s (phase: {status.phase or 'not created'}). "
+        f"Pod not ready after {WAIT_TIMEOUT}s (phase: {status.phase or 'not created'}).\n"
         f"Check: {t.describe('job', t.job)}"
     )
 
@@ -825,17 +883,43 @@ def show_deadline(t: Target, hint: CleanupHint) -> None:
     result = t.k.run("get", "job", t.job, "-o", "json")
     if result.returncode != 0:
         return
-    deadline = deadline_info(json.loads(result.stdout), int(time.time()))
+    job = json.loads(result.stdout)
+    ttl = dig(job, "spec", "ttlSecondsAfterFinished")
+    if isinstance(ttl, int):
+        hint.cleanup_seconds = ttl
+    deadline = deadline_info(job, int(time.time()))
     if deadline:
-        hint.deadline_at = deadline[0]
-        out(f"{C.RED}{C.B}💣 Self-destructs at {deadline[0]} (in {deadline[1]}){C.RST}")
+        hint.deadline_at, hint.deadline_end = deadline.at, deadline.end
+        out(
+            f"{C.RED}{C.B}💣 Self-destructs at {deadline.at} (in {deadline.left}){C.RST}"
+        )
+
+
+def restore_terminal() -> None:
+    if sys.stdout.isatty():
+        sys.stdout.write(TERMINAL_RESTORE)
+        sys.stdout.flush()
+
+
+def check_deadline_passed(t: Target, hint: CleanupHint) -> None:
+    """Marks the hint when the Job's deadline ended the shell."""
+    result = run_kubectl(
+        t.k.argv("get", "job", t.job, "-o", "json"), stderr=subprocess.DEVNULL
+    )
+    if result.returncode == 0 and deadline_exceeded(
+        json.loads(result.stdout), int(time.time())
+    ):
+        hint.deadline_passed = True
 
 
 def open_shell(t: Target, pod: str, use_tmux: bool, hint: CleanupHint) -> int:
     B, RST, CYN, DIM = C.B, C.RST, C.CYN, C.DIM
     shell_cmd = SHELL_CMD
     if use_tmux:
-        info(f"🧰 Making sure tmux is installed {DIM}(apt-get, may take a minute){RST}")
+        info(
+            f"Making sure tmux is installed {DIM}(apt-get, may take a minute){RST}",
+            "🧰",
+        )
         install = t.k.run(
             "exec", pod, "-c", t.container, "--", "sh", "-c", TMUX_INSTALL, stdout=None
         )
@@ -858,13 +942,19 @@ def open_shell(t: Target, pod: str, use_tmux: bool, hint: CleanupHint) -> int:
         )
         out(
             f"{CYN}   {B}nohup <command> > /tmp/out.log 2>&1 &{RST}{CYN}  "
-            f"then {B}tail -f /tmp/out.log{RST}{CYN}. "
-            f"Rerun this script and pick [r]euse to reconnect.{RST}"
+            f"then {B}tail -f /tmp/out.log{RST}"
         )
-    info(f"🐚 Opening shell {DIM}(exit to leave){RST}")
-    return run_foreground(
-        t.k.argv("exec", "-it", pod, "-c", t.container, "--", "sh", "-c", shell_cmd)
-    )
+        out(f"{CYN}   Rerun this script and pick [r]euse to reconnect.{RST}")
+    info(f"Opening shell {DIM}(exit to leave){RST}", "🐚")
+    try:
+        rc = run_foreground(
+            t.k.argv("exec", "-it", pod, "-c", t.container, "--", "sh", "-c", shell_cmd)
+        )
+    finally:
+        restore_terminal()
+    if rc != 0:
+        check_deadline_passed(t, hint)
+    return rc
 
 
 def usage_error(prog: str, msg: str) -> Abort:

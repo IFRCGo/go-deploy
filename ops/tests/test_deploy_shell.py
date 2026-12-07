@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import time
+import unicodedata
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -156,13 +157,41 @@ def test_parse_duration_invalid(text):
         (59, "59s"),
         (60, "1m"),
         (5400, "1h30m"),
+        (3630, "1h30s"),
         (28800, "8h"),
-        (86400, "1d"),
-        (90061, "1d1h1m1s"),
+        (86400, "24h"),
+        (90061, "25h1m1s"),
+        (129600, "36h"),
+        (172800, "48h"),
+        (172860, "2d1m"),
+        (216000, "2d12h"),
+        (259200, "3d"),
     ],
 )
 def test_fmt_duration(seconds, text):
     assert ds.fmt_duration(seconds) == text
+
+
+@pytest.mark.parametrize(
+    "seconds, text",
+    [
+        (-5, "0s"),
+        (0, "0s"),
+        (45, "45s"),
+        (59, "59s"),
+        (60, "1m"),
+        (119, "1m"),
+        (300, "5m"),
+        (3600, "1h"),
+        (3900, "1h 5m"),
+        (3959, "1h 5m"),
+        (86280, "23h 58m"),
+        (172800, "48h"),
+        (216300, "2d 12h 5m"),
+    ],
+)
+def test_fmt_time_left(seconds, text):
+    assert ds.fmt_time_left(seconds) == text
 
 
 @pytest.mark.parametrize(
@@ -171,8 +200,11 @@ def test_fmt_duration(seconds, text):
         (1, 60),
         (1800, 60),
         (6000, 60),
-        (6100, 61),
-        (28800, 288),
+        (7200, 60),
+        (8999, 60),
+        (9000, 120),
+        (28800, 300),
+        (57000, 600),
         (60000, 600),
         (86400, 600),
         (172800, 600),
@@ -271,7 +303,7 @@ def test_rerun_command_quotes_args():
             {
                 "evictable": True,
                 "deadline_seconds": 28800,
-                "ttl_seconds": 288,
+                "ttl_seconds": 300,
                 "resources": ds.Resources("200m", "200m"),
             },
         ),
@@ -286,8 +318,8 @@ def test_rerun_command_quotes_args():
         ),
     ],
 )
-def test_manifest_matches_bash_output(golden, deploy, kwargs):
-    """Golden files are the bash script's --print output for the same deployment and flags."""
+def test_manifest_matches_golden(golden, deploy, kwargs):
+    """Golden files are the script's --print output for the same deployment and flags."""
     assert (
         ds.to_json(manifest(deploy, **kwargs)) + "\n" == (FIXTURES / golden).read_text()
     )
@@ -422,6 +454,15 @@ def test_resources_summary():
     c = manifest()["spec"]["template"]["spec"]["containers"][0]
     assert ds.resources_summary(c) == "requests: cpu=1 memory=2Gi, limits: memory=4Gi"
     assert ds.resources_summary({}) == "requests: -, limits: -"
+    reordered = {
+        "resources": {
+            "requests": {"memory": "1Gi", "ephemeral-storage": "1Gi", "cpu": "1"},
+            "limits": {"memory": "2Gi", "cpu": "2"},
+        }
+    }
+    assert ds.resources_summary(reordered) == (
+        "requests: cpu=1 memory=1Gi ephemeral-storage=1Gi, limits: cpu=2 memory=2Gi"
+    )
 
 
 # --- existing Job --------------------------------------------------------------
@@ -441,7 +482,7 @@ def test_config_diff_changes():
     assert ds.config_diff(old, new) == [
         ("cpu limit", "-", "1"),
         ("safe-to-evict", "false", "true"),
-        ("deadline", "1d", "8h"),
+        ("deadline", "24h", "8h"),
     ]
 
 
@@ -458,7 +499,7 @@ def test_config_diff_other_image_and_missing_fields():
         ("memory request", "-", "2Gi"),
         ("memory limit", "-", "4Gi"),
         ("safe-to-evict", "-", "false"),
-        ("deadline", "1h30m", "1d"),
+        ("deadline", "1h30m", "24h"),
     ]
 
 
@@ -501,6 +542,14 @@ def test_job_state_deadline():
     no_status = job()
     del no_status["status"]
     assert ds.job_state(no_status, NOW) == "active"
+
+
+def test_deadline_exceeded():
+    assert not ds.deadline_exceeded(job(), NOW)
+    assert ds.deadline_exceeded(job(started_ago=86400), NOW)
+    assert ds.deadline_exceeded(failed_job(), NOW)
+    other = job(failed=1, startTime=iso(60), conditions=[condition("Failed", "X")])
+    assert not ds.deadline_exceeded(other, NOW)
 
 
 def test_job_failure():
@@ -581,8 +630,10 @@ def utc_tz(monkeypatch):
 def test_deadline_info(utc_tz):
     start = int(datetime(2026, 12, 7, 10, 0, tzinfo=UTC).timestamp())
     j = job(startTime="2026-12-07T10:00:00Z")
-    assert ds.deadline_info(j, start + 90) == ("Tue 10:00", "23h 58m")
-    assert ds.deadline_info(j, start + 86400 + 5) == ("Tue 10:00", "0h 0m")
+    end = start + 86400
+    assert ds.deadline_info(j, start + 90) == ("Tue 10:00", "23h 58m", end)
+    assert ds.deadline_info(j, end - 45) == ("Tue 10:00", "45s", end)
+    assert ds.deadline_info(j, end + 5) == ("Tue 10:00", "0s", end)
     del j["status"]["startTime"]
     assert ds.deadline_info(j, start) is None
 
@@ -835,8 +886,36 @@ def h(tmp_path):
     return Harness(tmp_path)
 
 
-DELETE_HINT = f"kubectl --context stub-ctx -n {NS} delete job {JOB}"
+DELETE_HINT = (
+    f"kubectl --context stub-ctx -n {NS} delete job {JOB} --cascade=foreground"
+)
 BUSY = "keeping its node busy until then."
+RESTORE = ds.TERMINAL_RESTORE
+MAX_COLUMNS = 100
+
+
+def columns(line: str) -> int:
+    """Terminal columns of a line: wide characters and emoji with VS16 take two."""
+    width = 0
+    for i, ch in enumerate(line):
+        if ch == "\ufe0f" or unicodedata.combining(ch):
+            continue
+        wide = unicodedata.east_asian_width(ch) in "WF"
+        width += 2 if wide or line[i + 1 : i + 2] == "\ufe0f" else 1
+    return width
+
+
+def assert_fits(output: str) -> None:
+    text = re.sub(r"\x1b(\[[0-9;?]*[a-zA-Z]|[78])", "", output)
+    long = [ln for ln in text.splitlines() if columns(ln) > MAX_COLUMNS]
+    assert not long, long
+
+
+def test_columns():
+    assert columns("abc") == 3
+    assert columns("⚠️  x") == 5
+    assert columns("🔹 x") == 4
+    assert columns("🗑️  x") == 5
 
 
 def test_create(h):
@@ -860,22 +939,32 @@ def test_create(h):
     assert r.stdin_of("create-stdin.json") == manifest()
     assert r.stdin_of("dryrun-stdin.json") == ds.dry_run_manifest(manifest())
     for line in (
-        f"🔹 Context stub-ctx, namespace {NS}, deployment web, container app",
-        f"🔹 Job {JOB} (example.org/app:1.0)",
-        "🔹 Resources requests: cpu=1 memory=2Gi, limits: memory=4Gi",
-        "🔹 Deadline 1d (Job removed 10m after it ends)",
-        "🔹 🔎 Validating Job spec...",
-        "🔹 🚀 Creating Job...",
+        f"🔹 Context stub-ctx, namespace {NS}\n",
+        "🔹 Deployment web, container app\n",
+        f"🔹 Job {JOB} (example.org/app:1.0)\n",
+        "🔹 Resources requests: cpu=1 memory=2Gi, limits: memory=4Gi\n",
+        "🔹 Deadline 24h (Job removed 10m after it ends)\n",
+        "\n🔎 Validating Job spec...\n",
+        "\n🚀 Creating Job...\n",
+        "\n⏳ Waiting for pod to be ready...\n",
         "✅ Pod web-shell-new01 ready",
         "(in 23h 58m)",
-        "💡 kubectl exec can drop mid-command. For long-running commands rerun with --tmux, or:",
-        "🔹 🐚 Opening shell (exit to leave)",
-        "STUB-EXEC-SHELL\n\n🧹 Delete the Job (and its pod) when done:\n" + DELETE_HINT,
+        (
+            "💡 kubectl exec can drop mid-command. For long-running commands rerun with --tmux, or:\n"
+            "   nohup <command> > /tmp/out.log 2>&1 &  then tail -f /tmp/out.log\n"
+            "   Rerun this script and pick [r]euse to reconnect.\n"
+        ),
+        "\n🐚 Opening shell (exit to leave)\n",
+        "STUB-EXEC-SHELL\n"
+        + RESTORE
+        + "\n🧹 Delete the Job (and its pod) when done:\n"
+        + DELETE_HINT,
         BUSY,
     ):
         assert line in r.output
-    assert "Evictable" not in r.output
-    assert "\x1b[" not in r.output
+    assert "Evictable" not in r.output and "Deadline passed" not in r.output
+    assert "\x1b[" not in r.output.replace(RESTORE, "")
+    assert_fits(r.output)
 
 
 @pytest.mark.parametrize("annotations", [{"deploy-shell/deployment": "worker"}, None])
@@ -919,7 +1008,7 @@ def test_delete_and_recreate(h):
     delete = r.index(f"delete job {JOB} --cascade=foreground --wait=true")
     create = r.index("create -f -")
     assert dry_run < still_there < delete < create
-    assert "🔹 🗑️  Deleting existing Job and its pod..." in r.output
+    assert "\n🗑️  Deleting existing Job and its pod...\n" in r.output
     assert f'job.batch "{JOB}" deleted\n✅ Deleted' in r.output
     assert r.calls[-1].startswith("exec -it web-shell-new01 ")
 
@@ -1028,7 +1117,7 @@ def test_terminating(h):
     existing["metadata"]["deletionTimestamp"] = iso(5)
     r = h.run(existing=existing)
     assert r.rc == 0, r.output
-    assert "🔹 ⏳ Existing Job is terminating, waiting for it to go..." in r.output
+    assert "\n⏳ Existing Job is terminating, waiting for it to go...\n" in r.output
     assert "❓" not in r.output
     wait = r.index(f"wait --for=delete job/{JOB} --timeout=60s")
     assert (
@@ -1056,7 +1145,7 @@ def test_terminating_timeout(h):
 def test_quit_and_eof(h, answers):
     r = h.run(answers=answers, existing=job(), pods=(pod_list(OLD_READY),))
     assert r.rc == 0
-    assert "🔹 👋 Nothing changed" in r.output
+    assert "👋 Nothing changed\n" in r.output and "🔹 👋" not in r.output
     assert not r.called("create") and not r.called("delete")
     assert "Delete the Job" not in r.output
 
@@ -1075,8 +1164,8 @@ def test_job_failed_during_wait(h):
     r = h.run(jobs=("auto", new_failed), pods=(pod_list(),))
     assert r.rc == 1
     assert (
-        f"❌ Job failed (X: Job has reached the specified backoff limit). "
-        f"Check: kubectl --context stub-ctx -n {NS} describe job {JOB}"
+        f"❌ Job failed (X: Job has reached the specified backoff limit).\n"
+        f"Check: kubectl --context stub-ctx -n {NS} describe job {JOB}\n"
     ) in r.output
     assert DELETE_HINT in r.output and "self-destructs" not in r.output
 
@@ -1086,10 +1175,11 @@ def test_image_pull_error(h):
     r = h.run(pods=(pod_list(NEW_PENDING), pod_list(pulling)))
     assert r.rc == 1
     assert (
-        f"❌ Pod can't start (ImagePullBackOff). Check: kubectl --context stub-ctx -n {NS} "
-        "describe pod web-shell-new01"
+        f"❌ Pod can't start (ImagePullBackOff).\nCheck: kubectl --context stub-ctx -n {NS} "
+        "describe pod web-shell-new01\n"
     ) in r.output
     assert DELETE_HINT in r.output
+    assert_fits(r.output)
 
 
 def test_pod_failed(h):
@@ -1102,7 +1192,7 @@ def test_pod_failed(h):
 def test_pod_not_ready_timeout(h):
     r = h.run(pods=(pod_list(),), T_WAIT_TIMEOUT="0.3")
     assert r.rc == 1
-    assert "❌ Pod not ready after 0.3s (phase: not created)." in r.output
+    assert "❌ Pod not ready after 0.3s (phase: not created).\nCheck: " in r.output
     assert DELETE_HINT in r.output
 
 
@@ -1152,6 +1242,7 @@ def test_reuse_with_other_config(h, flags, existing, diff, busy):
     assert r.rc == 0, r.output
     if diff:
         assert "⚠️  It differs from the requested config:\n   " + diff in r.output
+        assert_fits(r.output)
         assert (
             "⚠️  Reusing keeps the existing config; delete and recreate to apply the requested one"
             in r.output
@@ -1171,7 +1262,7 @@ def test_tmux(h):
         r.calls[-1] == f"exec -it web-shell-new01 -c app -- sh -c {ds.TMUX_SHELL_CMD}"
     )
     assert (
-        "🔹 🧰 Making sure tmux is installed (apt-get, may take a minute)\n✅ tmux ready"
+        "\n🧰 Making sure tmux is installed (apt-get, may take a minute)\n✅ tmux ready"
         in r.output
     )
     assert (
@@ -1183,6 +1274,8 @@ def test_tmux(h):
         "🪟 Detached from tmux? Your session keeps running. Reattach (pick [r]euse):\n"
     )
     assert f"\n{reattach}{SCRIPT} --tmux {NS} web\n\n🧹 Delete the Job" in r.output
+    assert f"STUB-EXEC-SHELL\n{RESTORE}\n🪟 Detached" in r.output
+    assert_fits(r.output)
 
 
 def test_tmux_install_fails(h):
@@ -1199,12 +1292,75 @@ def test_exec_exit_code_passes_through(h):
     r = h.run(S_EXEC_RC="3")
     assert r.rc == 3
     assert r.output.rstrip().endswith(BUSY)
+    assert r.calls[-1] == f"get job {JOB} -o json"
+    assert "Deadline passed" not in r.output
+
+
+def expired_job() -> dict:
+    return job(
+        manifest(),
+        uid="uid-new",
+        failed=1,
+        startTime=iso(86400),
+        conditions=[condition("FailureTarget"), condition("Failed")],
+    )
+
+
+@pytest.mark.parametrize("flags", [[], ["--tmux"]])
+def test_shell_killed_by_deadline(h, flags):
+    r = h.run(
+        *flags,
+        NS,
+        "web",
+        S_EXEC_RC="137",
+        jobs=("auto", "auto", h.file(expired_job())),
+    )
+    assert r.rc == 137
+    assert r.calls[-1] == f"get job {JOB} -o json"
+    assert (
+        "💣 Self-destructs at " in r.output
+        and f"STUB-EXEC-SHELL\n{RESTORE}\n"
+        "⌛ Deadline passed: Kubernetes removes the Job within 10m. To delete it now:\n"
+        + DELETE_HINT
+        + "\n"
+    ) in r.output
+    assert r.output.rstrip().endswith(DELETE_HINT)
+    for gone in ("Otherwise", "🧹", "Detached from tmux"):
+        assert gone not in r.output
+    assert_fits(r.output)
+
+
+def test_deadline_already_passed_on_exit(h):
+    # The fake Job started 90s ago, so a 1m deadline is over when the shell exits.
+    r = h.run("--deadline", "1m", NS, "web")
+    assert r.rc == 0, r.output
+    assert "🔹 Deadline 1m (Job removed 1m after it ends)" in r.output
+    assert "(in 0s)" in r.output
+    assert (
+        "⌛ Deadline passed: Kubernetes removes the Job within 1m. To delete it now:\n"
+        + DELETE_HINT
+    ) in r.output
+    assert "Otherwise" not in r.output
+
+
+def test_cleanup_delay_shown_in_whole_minutes(h):
+    r = h.run("--deadline", "2h", NS, "web")
+    assert r.rc == 0, r.output
+    assert "🔹 Deadline 2h (Job removed 1m after it ends)" in r.output
+    assert r.stdin_of("create-stdin.json")["spec"]["ttlSecondsAfterFinished"] == 60
+    assert "(in 1h 58m)" in r.output
+
+
+def test_restore_terminal_only_on_tty(capsys):
+    ds.restore_terminal()
+    assert capsys.readouterr().out == ""
 
 
 def test_ctrl_c_in_shell_prints_hint(h):
     r = h.run(interrupt_on="STUB-EXEC-SHELL", S_EXEC_HANG="1")
     assert r.rc == -signal.SIGINT
     assert "Traceback" not in r.output
+    assert f"{RESTORE}\n🧹 Delete the Job" in r.output
     assert DELETE_HINT in r.output
 
 
@@ -1236,6 +1392,7 @@ def test_header_warnings(h):
         in r.output
     )
     assert "⚠️  Uses hostNetwork: processes you start bind on the node" in r.output
+    assert_fits(r.output)
 
 
 def test_colors_on_terminal(h):
@@ -1299,6 +1456,7 @@ def test_help():
         "Usage: deploy_shell.py [options] <namespace> <deployment> [container]\n"
     )
     assert "(default: 24h)" in r.stdout
+    assert_fits(r.stdout)
 
 
 @pytest.mark.parametrize(
