@@ -11,7 +11,7 @@ The repository is structured as follows:
 
 - `base-infrastructure`: Contains the Terraform configuration files for deploying the Kubernetes clusters and other infrastructure components like managed databases, object storage etc on Azure.
 - `applications/argocd`: Contains the definitions of kubernetes resoures for managing applications whose deployment is managed by [ArgoCD](https://argo-cd.readthedocs.io/en/stable/).
-
+- `ops`: Helper scripts run by hand, not by CI. See [./ops/README.md](./ops/README.md).
 
 ## Monitoring
 Detail here [./docs/monitoring.md](./docs/monitoring.md)
