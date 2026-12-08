@@ -1,0 +1,118 @@
+{
+  "apiVersion": "batch/v1",
+  "kind": "Job",
+  "metadata": {
+    "name": "web-shell",
+    "namespace": "demo",
+    "labels": {
+      "app.kubernetes.io/name": "deploy-shell"
+    },
+    "annotations": {
+      "deploy-shell/deployment": "web",
+      "deploy-shell/container": "app"
+    }
+  },
+  "spec": {
+    "backoffLimit": 0,
+    "activeDeadlineSeconds": 28800,
+    "ttlSecondsAfterFinished": 300,
+    "template": {
+      "metadata": {
+        "labels": {
+          "app.kubernetes.io/name": "deploy-shell"
+        },
+        "annotations": {
+          "cluster-autoscaler.kubernetes.io/safe-to-evict": "true"
+        }
+      },
+      "spec": {
+        "serviceAccountName": "web",
+        "securityContext": {
+          "runAsNonRoot": true
+        },
+        "nodeSelector": {
+          "kubernetes.io/os": "linux"
+        },
+        "tolerations": [
+          {
+            "key": "dedicated",
+            "value": "web",
+            "effect": "NoSchedule"
+          }
+        ],
+        "containers": [
+          {
+            "name": "app",
+            "image": "example.org/app:1.0",
+            "command": [
+              "sleep",
+              "infinity"
+            ],
+            "env": [
+              {
+                "name": "APP_MODE",
+                "value": "demo"
+              },
+              {
+                "name": "APP_TOKEN",
+                "valueFrom": {
+                  "secretKeyRef": {
+                    "name": "app-secrets",
+                    "key": "token"
+                  }
+                }
+              }
+            ],
+            "envFrom": [
+              {
+                "secretRef": {
+                  "name": "app-secrets"
+                }
+              },
+              {
+                "configMapRef": {
+                  "name": "app-config"
+                }
+              }
+            ],
+            "resources": {
+              "requests": {
+                "cpu": "200m",
+                "memory": "2Gi"
+              },
+              "limits": {
+                "memory": "4Gi",
+                "cpu": "200m"
+              }
+            },
+            "volumeMounts": [
+              {
+                "name": "config",
+                "mountPath": "/etc/app",
+                "readOnly": true
+              },
+              {
+                "name": "tmp",
+                "mountPath": "/tmp"
+              }
+            ]
+          }
+        ],
+        "volumes": [
+          {
+            "name": "config",
+            "configMap": {
+              "name": "app-config"
+            }
+          },
+          {
+            "name": "tmp",
+            "emptyDir": {}
+          }
+        ],
+        "restartPolicy": "Never",
+        "terminationGracePeriodSeconds": 5
+      }
+    }
+  }
+}

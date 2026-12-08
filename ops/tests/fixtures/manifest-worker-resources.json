@@ -1,0 +1,122 @@
+{
+  "apiVersion": "batch/v1",
+  "kind": "Job",
+  "metadata": {
+    "name": "worker-shell",
+    "namespace": "demo",
+    "labels": {
+      "app.kubernetes.io/name": "deploy-shell"
+    },
+    "annotations": {
+      "deploy-shell/deployment": "worker",
+      "deploy-shell/container": "worker"
+    }
+  },
+  "spec": {
+    "backoffLimit": 0,
+    "activeDeadlineSeconds": 5400,
+    "ttlSecondsAfterFinished": 60,
+    "template": {
+      "metadata": {
+        "labels": {
+          "app.kubernetes.io/name": "deploy-shell"
+        },
+        "annotations": {
+          "cluster-autoscaler.kubernetes.io/safe-to-evict": "false"
+        }
+      },
+      "spec": {
+        "serviceAccountName": "worker",
+        "automountServiceAccountToken": false,
+        "securityContext": {
+          "runAsUser": 1000
+        },
+        "affinity": {
+          "nodeAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": {
+              "nodeSelectorTerms": [
+                {
+                  "matchExpressions": [
+                    {
+                      "key": "example.org/disk",
+                      "operator": "In",
+                      "values": [
+                        "ssd"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "containers": [
+          {
+            "name": "worker",
+            "image": "python:3.11-slim",
+            "command": [
+              "sleep",
+              "infinity"
+            ],
+            "env": [
+              {
+                "name": "WORKERS",
+                "value": "4"
+              }
+            ],
+            "resources": {
+              "requests": {
+                "cpu": "100m",
+                "memory": "512Mi"
+              },
+              "limits": {
+                "cpu": "1",
+                "memory": "2Gi"
+              }
+            },
+            "volumeMounts": [
+              {
+                "name": "scratch",
+                "mountPath": "/tmp"
+              },
+              {
+                "name": "scratch",
+                "mountPath": "/cache",
+                "subPath": "cache"
+              },
+              {
+                "name": "secrets",
+                "mountPath": "/etc/worker",
+                "readOnly": true
+              },
+              {
+                "name": "data",
+                "mountPath": "/data"
+              }
+            ]
+          }
+        ],
+        "volumes": [
+          {
+            "name": "scratch",
+            "emptyDir": {}
+          },
+          {
+            "name": "secrets",
+            "secret": {
+              "secretName": "app-secrets"
+            }
+          },
+          {
+            "name": "data",
+            "persistentVolumeClaim": {
+              "claimName": "worker-data"
+            }
+          }
+        ],
+        "restartPolicy": "Never",
+        "terminationGracePeriodSeconds": 5
+      }
+    }
+  }
+}
