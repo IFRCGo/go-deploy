@@ -100,6 +100,11 @@ The federated credentials pin `monitoring-kube-prometheus-prometheus`,
 `monitoring-thanos-store` and `monitoring-thanos-compactor`. Renaming any of these
 service accounts breaks blob auth.
 
+`monitoring/kube-prometheus-stack.yaml` defines three alert rules in
+`additionalPrometheusRulesMap.thanos`: `ThanosCompactHalted`, `ThanosSidecarUploadFailures`
+and `ThanosSidecarNoUploads`. Prometheus evaluates them and Grafana lists them under
+Alerting, but Alertmanager is disabled, so nothing sends them anywhere.
+
 `thanos-metrics` has no lifecycle tiering. The compactor deletes raw blocks at around
 30 days and deletes source blocks once it has compacted them, so Cool would bill early
 deletion on most blocks.

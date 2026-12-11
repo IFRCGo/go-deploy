@@ -132,6 +132,53 @@ spec:
                     requests:
                       storage: 32Gi  # Cost is defined at tier level
 
+        # Prometheus evaluates these and Grafana lists them under Alerting.
+        # Nothing routes them anywhere while alertmanager is disabled.
+        additionalPrometheusRulesMap:
+          thanos:
+            groups:
+              - name: thanos
+                rules:
+                  - alert: ThanosCompactHalted
+                    # A halted compactor stops compacting, downsampling and
+                    # applying retention until it restarts
+                    expr: max by (job) (thanos_compact_halted{job="monitoring-thanos-compact"}) == 1
+                    for: 5m
+                    labels:
+                      severity: critical
+                    annotations:
+                      summary: Thanos compactor has halted
+                      description: >-
+                        {{ $labels.job }} stopped compacting, downsampling and applying
+                        retention, usually on overlapping or corrupted blocks. Check its
+                        logs, fix the cause and restart the pod.
+                  - alert: ThanosSidecarUploadFailures
+                    expr: sum by (job) (rate(thanos_shipper_upload_failures_total{job="monitoring-kube-prometheus-thanos-discovery"}[5m])) > 0
+                    for: 15m
+                    labels:
+                      severity: critical
+                    annotations:
+                      summary: Thanos sidecar is failing to upload blocks to blob
+                      description: >-
+                        {{ $labels.job }} has failed block uploads for 15m. Prometheus
+                        keeps 3d locally, so blocks not uploaded within 3d are lost.
+                        Check the thanos-sidecar logs (workload identity, blob role).
+                  - alert: ThanosSidecarNoUploads
+                    # Prometheus cuts a block every 2h, so 6h without an upload means
+                    # the shipper is stuck. Skipped for the first 6h after a restart.
+                    expr: |
+                      sum by (job) (increase(thanos_shipper_uploads_total{job="monitoring-kube-prometheus-thanos-discovery"}[6h])) == 0
+                      and on (job)
+                      time() - max by (job) (process_start_time_seconds{job="monitoring-kube-prometheus-thanos-discovery"}) > 6 * 3600
+                    for: 15m
+                    labels:
+                      severity: warning
+                    annotations:
+                      summary: Thanos sidecar has not uploaded a block in 6h
+                      description: >-
+                        {{ $labels.job }} uploaded no block in the last 6h. Prometheus
+                        keeps 3d locally, so blocks not uploaded within 3d are lost.
+
         # TODO: Enable and configure this
         alertmanager:
             enabled: false
