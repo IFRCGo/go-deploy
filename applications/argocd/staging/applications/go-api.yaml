@@ -10,7 +10,7 @@ spec:
   source:
     repoURL: ghcr.io/ifrcgo
     chart: ifrcgo-helm
-    targetRevision: 2.0.4-56a0403
+    targetRevision: 2.0.5-98907dd
     helm:
       valueFiles:
         - values/traefik.yaml
