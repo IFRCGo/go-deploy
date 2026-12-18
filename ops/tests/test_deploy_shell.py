@@ -25,7 +25,7 @@ HERE = Path(__file__).resolve().parent
 SCRIPT = HERE.parent / "deploy_shell.py"
 FIXTURES = HERE / "fixtures"
 NS = "demo"
-JOB = "web-shell"
+JOB = "deploy-shell-web"
 
 spec = importlib.util.spec_from_file_location("deploy_shell", SCRIPT)
 ds = importlib.util.module_from_spec(spec)
@@ -44,7 +44,7 @@ def iso(seconds_ago: int) -> str:
 
 def manifest(deploy: str = "web", **kwargs) -> dict:
     args = {
-        "job": f"{deploy}-shell",
+        "job": f"deploy-shell-{deploy}",
         "deployment": deploy,
         "container": load(f"deploy-{deploy}.json")["spec"]["template"]["spec"][
             "containers"
@@ -115,9 +115,11 @@ def pod_list(*pods: dict) -> dict:
     return {"apiVersion": "v1", "kind": "List", "items": list(pods)}
 
 
-OLD_READY = pod("web-shell-old01", "uid-old", "Running", "True")
-NEW_PENDING = pod("web-shell-new01", "uid-new", "Pending", "False", "ContainerCreating")
-NEW_READY = pod("web-shell-new01", "uid-new", "Running", "True")
+OLD_READY = pod("deploy-shell-web-old01", "uid-old", "Running", "True")
+NEW_PENDING = pod(
+    "deploy-shell-web-new01", "uid-new", "Pending", "False", "ContainerCreating"
+)
+NEW_READY = pod("deploy-shell-web-new01", "uid-new", "Running", "True")
 
 
 # --- durations ---------------------------------------------------------------
@@ -571,14 +573,14 @@ def test_job_failure():
 
 def test_pod_selection_by_owner_uid():
     old_terminating = pod(
-        "web-shell-new00", "uid-new", "Running", "True", deleting=True
+        "deploy-shell-web-new00", "uid-new", "Running", "True", deleting=True
     )
     pods = pod_list(OLD_READY, old_terminating, NEW_PENDING, NEW_READY)
     assert ds.select_pod(pods, "uid-new") == ds.PodStatus(
-        "web-shell-new01", "Pending", "False", "ContainerCreating"
+        "deploy-shell-web-new01", "Pending", "False", "ContainerCreating"
     )
     assert ds.select_pod(pods, "uid-old") == ds.PodStatus(
-        "web-shell-old01", "Running", "True", ""
+        "deploy-shell-web-old01", "Running", "True", ""
     )
     assert (
         ds.select_pod(pod_list(OLD_READY, old_terminating), "uid-new") == ds.PodStatus()
@@ -711,7 +713,7 @@ elif verb == "create" and "--dry-run=server" in rest:
     write("dryrun-stdin.json", sys.stdin.read())
     if env.get("S_DRYRUN_FAIL"):
         sys.exit(print("Error from server (Invalid): stub dry-run rejection", file=sys.stderr) or 1)
-    print("job.batch/web-shell-abcde")
+    print("job.batch/deploy-shell-web-abcde")
 elif verb == "create":
     data = sys.stdin.read()
     write("create-stdin.json", data)
@@ -934,7 +936,7 @@ def test_create(h):
     )
     assert r.calls[13:] == [
         f"get job {JOB} -o json",
-        f"exec -it web-shell-new01 -c app -- sh -c {ds.SHELL_CMD}",
+        f"exec -it deploy-shell-web-new01 -c app -- sh -c {ds.SHELL_CMD}",
     ]
     assert r.stdin_of("create-stdin.json") == manifest()
     assert r.stdin_of("dryrun-stdin.json") == ds.dry_run_manifest(manifest())
@@ -947,7 +949,7 @@ def test_create(h):
         "\n🔎 Validating Job spec...\n",
         "\n🚀 Creating Job...\n",
         "\n⏳ Waiting for pod to be ready...\n",
-        "✅ Pod web-shell-new01 ready",
+        "✅ Pod deploy-shell-web-new01 ready",
         "(in 23h 58m)",
         (
             "💡 kubectl exec can drop mid-command. For long-running commands rerun with --tmux, or:\n"
@@ -992,7 +994,9 @@ def test_reuse(h):
     assert "✅ Reusing existing Job" in r.output
     assert "differs" not in r.output and "Reusing keeps" not in r.output
     assert not r.called("create") and not r.called("delete")
-    assert r.calls[-1] == f"exec -it web-shell-old01 -c app -- sh -c {ds.SHELL_CMD}"
+    assert (
+        r.calls[-1] == f"exec -it deploy-shell-web-old01 -c app -- sh -c {ds.SHELL_CMD}"
+    )
     assert DELETE_HINT in r.output and BUSY in r.output
 
 
@@ -1010,7 +1014,7 @@ def test_delete_and_recreate(h):
     assert dry_run < still_there < delete < create
     assert "\n🗑️  Deleting existing Job and its pod...\n" in r.output
     assert f'job.batch "{JOB}" deleted\n✅ Deleted' in r.output
-    assert r.calls[-1].startswith("exec -it web-shell-new01 ")
+    assert r.calls[-1].startswith("exec -it deploy-shell-web-new01 ")
 
 
 def test_dry_run_fails_before_delete(h):
@@ -1171,19 +1175,23 @@ def test_job_failed_during_wait(h):
 
 
 def test_image_pull_error(h):
-    pulling = pod("web-shell-new01", "uid-new", "Pending", "False", "ImagePullBackOff")
+    pulling = pod(
+        "deploy-shell-web-new01", "uid-new", "Pending", "False", "ImagePullBackOff"
+    )
     r = h.run(pods=(pod_list(NEW_PENDING), pod_list(pulling)))
     assert r.rc == 1
     assert (
         f"❌ Pod can't start (ImagePullBackOff).\nCheck: kubectl --context stub-ctx -n {NS} "
-        "describe pod web-shell-new01\n"
+        "describe pod deploy-shell-web-new01\n"
     ) in r.output
     assert DELETE_HINT in r.output
     assert_fits(r.output)
 
 
 def test_pod_failed(h):
-    r = h.run(pods=(pod_list(pod("web-shell-new01", "uid-new", "Failed", "False")),))
+    r = h.run(
+        pods=(pod_list(pod("deploy-shell-web-new01", "uid-new", "Failed", "False")),)
+    )
     assert r.rc == 1
     assert "❌ Pod exited (phase Failed); the image may lack sleep." in r.output
     assert DELETE_HINT in r.output
@@ -1199,8 +1207,8 @@ def test_pod_not_ready_timeout(h):
 def test_old_pods_ignored(h):
     r = h.run(pods=(pod_list(OLD_READY, NEW_PENDING), pod_list(OLD_READY, NEW_READY)))
     assert r.rc == 0, r.output
-    assert "✅ Pod web-shell-new01 ready" in r.output
-    assert r.calls[-1].startswith("exec -it web-shell-new01 ")
+    assert "✅ Pod deploy-shell-web-new01 ready" in r.output
+    assert r.calls[-1].startswith("exec -it deploy-shell-web-new01 ")
 
 
 def test_evictable_create(h):
@@ -1257,9 +1265,12 @@ def test_reuse_with_other_config(h, flags, existing, diff, busy):
 def test_tmux(h):
     r = h.run("--tmux", NS, "web")
     assert r.rc == 0, r.output
-    assert r.calls[-2] == f"exec web-shell-new01 -c app -- sh -c {ds.TMUX_INSTALL}"
     assert (
-        r.calls[-1] == f"exec -it web-shell-new01 -c app -- sh -c {ds.TMUX_SHELL_CMD}"
+        r.calls[-2] == f"exec deploy-shell-web-new01 -c app -- sh -c {ds.TMUX_INSTALL}"
+    )
+    assert (
+        r.calls[-1]
+        == f"exec -it deploy-shell-web-new01 -c app -- sh -c {ds.TMUX_SHELL_CMD}"
     )
     assert (
         "\n🧰 Making sure tmux is installed (apt-get, may take a minute)\n✅ tmux ready"
@@ -1282,7 +1293,9 @@ def test_tmux_install_fails(h):
     r = h.run("--tmux", NS, "web", S_TMUX_RC="3")
     assert r.rc == 0, r.output
     assert "⚠️  Couldn't install tmux (see above); opening a plain shell" in r.output
-    assert r.calls[-1] == f"exec -it web-shell-new01 -c app -- sh -c {ds.SHELL_CMD}"
+    assert (
+        r.calls[-1] == f"exec -it deploy-shell-web-new01 -c app -- sh -c {ds.SHELL_CMD}"
+    )
     assert (
         "💡 kubectl exec can drop" in r.output and "Detached from tmux" not in r.output
     )
@@ -1485,6 +1498,9 @@ def test_usage_errors(args, message):
 
 
 def test_job_name_too_long():
-    r = run_plain("ns", "d" * 58)
+    r = run_plain("ns", "d" * 51)
     assert r.returncode == 1
-    assert r.stderr == f"❌ Job name {'d' * 58}-shell is longer than 63 characters\n"
+    assert (
+        r.stderr
+        == f"❌ Job name deploy-shell-{'d' * 51} is longer than 63 characters\n"
+    )

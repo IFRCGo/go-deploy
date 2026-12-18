@@ -9,6 +9,7 @@ The pod runs `sleep infinity` with one container's image, env, volume mounts and
 service account. It drops probes, ports, lifecycle hooks, init containers, other
 containers, pod (anti-)affinity, topology spread, readiness gates and priority, and
 gets its own labels so the deployment's Services and controllers ignore it.
+The Job is named deploy-shell-<deployment>.
 The Job fails after --deadline (activeDeadlineSeconds, default 24h), which deletes its pod,
 and is removed after a cleanup delay of 1% of the deadline, rounded to whole minutes and
 between 1 and 10 minutes (ttlSecondsAfterFinished). Unless --evictable is given, the pod is
@@ -30,6 +31,8 @@ from typing import Any, NamedTuple
 
 DEFAULT_DEADLINE = "24h"
 JOB_NAME_MAX = 63
+# Every Job this script creates starts with this prefix, so access rules can match them by name.
+JOB_PREFIX = "deploy-shell-"
 WAIT_TIMEOUT = 180
 POLL_INTERVAL = 2
 TERMINATING_TIMEOUT = "60s"
@@ -157,6 +160,7 @@ Options:
 Options take "--flag value" or "--flag=value".
 The *-request/*-limit flags take precedence over --cpu/--memory.
 Resources not given keep the deployment's values.
+The Job is named deploy-shell-<deployment>.
 """
 
 
@@ -975,7 +979,7 @@ def run(prog: str, argv: list[str], hint: CleanupHint) -> int:
 
     ns, deployment = opts.args[0], opts.args[1]
     container = opts.args[2] if len(opts.args) > 2 else ""
-    job_name = f"{deployment}-shell"
+    job_name = f"{JOB_PREFIX}{deployment}"
     # The Job name is copied into the pod's job-name label, which allows at most 63 characters.
     if len(job_name) > JOB_NAME_MAX:
         raise die(f"Job name {B}{job_name}{RST}{RED} is longer than 63 characters")

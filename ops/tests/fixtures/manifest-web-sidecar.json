@@ -2,7 +2,7 @@
   "apiVersion": "batch/v1",
   "kind": "Job",
   "metadata": {
-    "name": "web-shell",
+    "name": "deploy-shell-web",
     "namespace": "demo",
     "labels": {
       "app.kubernetes.io/name": "deploy-shell"

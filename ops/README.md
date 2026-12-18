@@ -31,7 +31,7 @@ Requires `kubectl`, Python 3.11+ and an interactive terminal. The script uses on
 
 Resources not given keep the deployment's values. The `*-request` / `*-limit` options take precedence over `--cpu` / `--memory`.
 
-The Job is named `<deployment>-shell`. If it already exists, the script asks whether to reuse it or delete and recreate it. It refuses to touch a Job with that name that it didn't create for the same deployment.
+The Job is named `deploy-shell-<deployment>`. If it already exists, the script asks whether to reuse it or delete and recreate it. It refuses to touch a Job with that name that it didn't create for the same deployment.
 
 ### Long-running commands
 
@@ -65,7 +65,7 @@ The Job keeps running after a disconnect. Rerun the script and pick `[r]euse` to
 ### Cleanup and deadline
 
 - The Job fails when the deadline passes (`--deadline`, default 24h), which deletes its pod. Kubernetes removes the Job after a cleanup delay of 1% of the deadline, rounded to whole minutes and between 1 and 10 minutes (10 minutes for the default), so nothing is left behind.
-- The script shows the deadline when the shell opens, and prints it with the delete command when you exit (or says that it passed). `kubectl delete job <deployment>-shell --cascade=foreground` removes the Job and its pod, and returns once the pod is gone.
+- The script shows the deadline when the shell opens, and prints it with the delete command when you exit (or says that it passed). `kubectl delete job deploy-shell-<deployment> --cascade=foreground` removes the Job and its pod, and returns once the pod is gone.
 - The pod has the annotation `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"`, so the cluster autoscaler doesn't remove its node while the shell runs. A forgotten shell keeps its node up until the deadline. `--evictable` sets the annotation to `"true"`; the autoscaler may then kill the shell to scale the node down.
 
 ### Tests
