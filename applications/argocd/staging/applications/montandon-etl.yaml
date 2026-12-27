@@ -10,7 +10,7 @@ spec:
   source:
     repoURL: ghcr.io/ifrcgo
     chart: montandon-etl-helm
-    targetRevision: 0.1.1-develop.c49a23fc
+    targetRevision: 0.1.1-develop.cfdd4e75
     helm:
       valueFiles:
         - values/operators.yaml
